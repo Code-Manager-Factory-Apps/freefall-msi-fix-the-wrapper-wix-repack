@@ -39,10 +39,23 @@ def scan_entry(source, name, key):
 
 
 def review_verdicts(raw):
+    data = {}
     if isinstance(raw, dict):
-        data = raw.get("reviews", raw)
-    else:
-        data = {}
+        reviews_raw = raw.get("reviews", raw)
+        if isinstance(reviews_raw, dict):
+            data = reviews_raw
+        elif isinstance(reviews_raw, list):
+            data = {
+                item["id"]: item
+                for item in reviews_raw
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+    elif isinstance(raw, list):
+        data = {
+            item["id"]: item
+            for item in raw
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
     result = {}
     for name in REVIEW_NAMES:
         value = data.get(name)
@@ -80,8 +93,15 @@ def main():
             else:
                 evidence.setdefault(key, value)
 
+    windows_verify = load(args.windows_verify, {})
+    if isinstance(windows_verify, dict) and isinstance(windows_verify.get("signatures"), dict):
+        evidence["signatures"] = {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in windows_verify["signatures"].items()
+        }
+
     scans = []
-    inputs = (("defender", load(args.windows_verify, {})), ("clamav", load(args.clamav, {})), ("virustotal", load(args.vt, {})))
+    inputs = (("defender", windows_verify), ("clamav", load(args.clamav, {})), ("virustotal", load(args.vt, {})))
     for key, source in inputs:
         item = scan_entry(source, SCAN_NAMES[key], key)
         if item and item not in scans:
@@ -93,9 +113,18 @@ def main():
         value = load(getattr(args, field), None)
         if value is not None:
             evidence[field] = value
+    if isinstance(evidence.get("diff"), dict) and not isinstance(evidence.get("content_diff"), dict):
+        evidence["content_diff"] = evidence["diff"]
 
     cert = evidence.setdefault("certificate", {})
     if isinstance(cert, dict):
+        if isinstance(manifest, dict):
+            if manifest.get("cert_subject") and not cert.get("subject"):
+                cert["subject"] = manifest["cert_subject"]
+            if manifest.get("cert_thumbprint") and not cert.get("thumbprint_sha1"):
+                cert["thumbprint_sha1"] = manifest["cert_thumbprint"]
+        if isinstance(windows_verify, dict) and windows_verify.get("cert_thumbprint") and not cert.get("thumbprint_sha1"):
+            cert["thumbprint_sha1"] = windows_verify["cert_thumbprint"]
         cert["public_cer_path"] = "public-cert/Freefall-v0.6.0-SelfSigned.cer"
         cert["public_pem_path"] = "public-cert/Freefall-v0.6.0-SelfSigned.pem"
 
