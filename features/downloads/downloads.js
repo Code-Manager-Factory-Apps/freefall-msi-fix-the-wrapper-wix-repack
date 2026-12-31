@@ -88,15 +88,18 @@ export function renderDownloads(container, data, options = {}) {
   if (!container) return;
   clear(container);
 
+  const hasEvidenceError = Boolean(data?.errors?.evidence && !data?.evidence);
   const evidence = data?.evidence ?? data ?? {};
   const release = evidence?.release ?? {};
   const upstream = evidence?.upstream ?? {};
   const msiUrl = safeUrl(release.msi_url);
-  const isVerified = release.msi_verified === true && Boolean(msiUrl);
-  const status = evidence?.msi_release_status ?? (isVerified ? 'published' : 'pending_workflow');
+  const isVerified = !hasEvidenceError && release.msi_verified === true && Boolean(msiUrl);
+  const status = hasEvidenceError ? 'error' : (evidence?.msi_release_status ?? (isVerified ? 'published' : 'pending_workflow'));
 
-  const bannerTarget = options?.banner ?? (typeof document !== 'undefined' ? document.getElementById('gate-banner') : null);
-  if (bannerTarget && bannerTarget !== container) {
+  const bannerTarget = 'banner' in options
+    ? options.banner
+    : (typeof document !== 'undefined' ? document.getElementById('gate-banner') : null);
+  if (bannerTarget && bannerTarget !== container && !hasEvidenceError) {
     renderBannerNode(bannerTarget, evidence, isVerified);
   }
 
@@ -111,16 +114,23 @@ export function renderDownloads(container, data, options = {}) {
 
   if (!isVerified) {
     const inlineNotice = el('div', { className: 'error-state' });
-    const noticeLabel = status === 'blocked_no_gh_auth' ? 'BLOCKED' : 'PENDING';
+    const noticeLabel = hasEvidenceError ? 'DATA ERROR' : (status === 'blocked_no_gh_auth' ? 'BLOCKED' : 'PENDING');
+    const noticeTone = hasEvidenceError ? 'fail' : (status === 'blocked_no_gh_auth' ? 'blocked' : 'na');
     inlineNotice.append(
       el('p', {}, [
-        badge(noticeLabel, status === 'blocked_no_gh_auth' ? 'blocked' : 'na'),
+        badge(noticeLabel, noticeTone),
         ' ',
-        el('strong', { text: 'Signed MSI download is withheld until verification passes.' }),
+        el('strong', {
+          text: hasEvidenceError
+            ? 'Release metadata could not be loaded.'
+            : 'Signed MSI download is withheld until verification passes.',
+        }),
       ]),
       el('p', {
-        text: release.blocker_reason
-          || 'release.msi_verified is not true. Once the Windows CI workflow builds, signs, scans, and verifies the MSI, this card will unlock the direct download.',
+        text: hasEvidenceError
+          ? `Unable to load data/evidence.json: ${data.errors.evidence}`
+          : (release.blocker_reason
+            || 'release.msi_verified is not true. Once the Windows CI workflow builds, signs, scans, and verifies the MSI, this card will unlock the direct download.'),
       }),
     );
     container.append(inlineNotice);
@@ -133,12 +143,13 @@ export function renderDownloads(container, data, options = {}) {
   if (isVerified) {
     actionRow.append(makeLink(msiUrl, `Download ${msiFilename}`, 'button'));
   } else {
+    const unavailableLabel = hasEvidenceError ? 'Data Error' : (status === 'blocked_no_gh_auth' ? 'Blocked' : 'Pending');
     actionRow.append(
       el('button', {
         type: 'button',
         className: 'button',
         disabled: true,
-        text: `${msiFilename} (Unavailable — ${status === 'blocked_no_gh_auth' ? 'Blocked' : 'Pending'})`,
+        text: `${msiFilename} (Unavailable — ${unavailableLabel})`,
       }),
     );
   }
@@ -154,15 +165,25 @@ export function renderDownloads(container, data, options = {}) {
         el('p', {
           text: isVerified
             ? 'Authenticode self-signed 1:1 rebuild of upstream Freefall v0.6.0.'
-            : 'Awaiting verified Windows build and release asset publication.',
+            : (hasEvidenceError
+              ? 'Unable to verify release status because evidence metadata failed to load.'
+              : 'Awaiting verified Windows build and release asset publication.'),
         }),
       ]),
-      badge(isVerified ? 'Verified' : (status === 'blocked_no_gh_auth' ? 'Blocked' : 'Pending'), isVerified ? 'pass' : 'blocked'),
+      badge(
+        isVerified ? 'Verified' : (hasEvidenceError ? 'Data Error' : (status === 'blocked_no_gh_auth' ? 'Blocked' : 'Pending')),
+        isVerified ? 'pass' : (hasEvidenceError ? 'fail' : 'blocked'),
+      ),
     ]),
     actionRow,
     el('dl', { className: 'data-list' }, [
       ...makeDataRow('Installer File', el('span', { className: 'mono', text: msiFilename })),
-      ...makeDataRow('Installer Size', el('span', { text: formatBytes(release.msi_size_bytes) })),
+      ...makeDataRow(
+        'Installer Size',
+        release.msi_size_bytes !== null && release.msi_size_bytes !== undefined && release.msi_size_bytes !== '' && Number.isFinite(Number(release.msi_size_bytes)) && Number(release.msi_size_bytes) > 0
+          ? el('span', { text: formatBytes(release.msi_size_bytes) })
+          : el('span', { className: 'muted', text: 'Pending' }),
+      ),
       ...makeDataRow(
         'MSI SHA-256',
         sha256Value

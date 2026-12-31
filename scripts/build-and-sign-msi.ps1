@@ -235,7 +235,16 @@ $wixVersionOut = ((& $wixExe --version 2>&1) -join " ").Trim()
 
 $certSubject = "CN=Freefall v$Version Self-Signed"
 $cert = $null
+$certThumbprint = $null
+$cngKeyName = $null
+$cngUniqueName = $null
+$cngProvider = $null
+$cspContainerName = $null
+$cspUniqueName = $null
+$cspProviderName = $null
 $privateKeyPurged = $false
+$buildSucceeded = $false
+$meta = $null
 $outMsiPath = Join-Path $OutDirResolved "Freefall-windows-x64.msi"
 $cerPath = Join-Path $OutDirResolved "Freefall-v$Version-SelfSigned.cer"
 $pemPath = Join-Path $OutDirResolved "Freefall-v$Version-SelfSigned.pem"
@@ -253,13 +262,34 @@ try {
         -HashAlgorithm SHA256 `
         -NotAfter (Get-Date).AddYears(2)
 
+    $certThumbprint = $cert.Thumbprint
+
+    # Capture underlying private key metadata so cleanup can explicitly delete and verify key removal
+    $rsaKey = $null
+    try {
+        $rsaKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+        if ($rsaKey -is [System.Security.Cryptography.RSACng] -and $rsaKey.Key) {
+            $cngKeyName = $rsaKey.Key.KeyName
+            $cngUniqueName = $rsaKey.Key.UniqueName
+            $cngProvider = $rsaKey.Key.Provider
+        } elseif ($rsaKey -is [System.Security.Cryptography.RSACryptoServiceProvider] -and $rsaKey.CspKeyContainerInfo) {
+            $cspContainerName = $rsaKey.CspKeyContainerInfo.KeyContainerName
+            $cspUniqueName = $rsaKey.CspKeyContainerInfo.UniqueKeyContainerName
+            $cspProviderName = $rsaKey.CspKeyContainerInfo.ProviderName
+        }
+    } finally {
+        if ($rsaKey) {
+            $rsaKey.Dispose()
+        }
+    }
+
     Export-Certificate -Cert $cert -FilePath $cerPath -Type CERT | Out-Null
     Export-CertPem -Cert $cert -PemPath $pemPath
 
     # Sign stage/bin/freefall-windows.exe before repacking MSI
     $exeTsa = Invoke-SignToolWithTimestamp `
         -SignTool $signTool `
-        -Thumbprint $cert.Thumbprint `
+        -Thumbprint $certThumbprint `
         -TargetPath $clientExePath `
         -Description "Freefall v$Version"
 
@@ -287,7 +317,7 @@ try {
     # Sign the repacked MSI
     $msiTsa = Invoke-SignToolWithTimestamp `
         -SignTool $signTool `
-        -Thumbprint $cert.Thumbprint `
+        -Thumbprint $certThumbprint `
         -TargetPath $outMsiPath `
         -Description "Freefall v$Version Installer"
 
@@ -302,30 +332,92 @@ try {
         msi_sha256         = (Get-FileSha256Lower -Path $outMsiPath)
         client_exe_path    = $clientExePath
         client_exe_sha256  = (Get-FileSha256Lower -Path $clientExePath)
-        cert_thumbprint    = $cert.Thumbprint
+        cert_thumbprint    = $certThumbprint
         cert_subject       = $certSubject
         cer_path           = $cerPath
         pem_path           = $pemPath
         wix_version        = $wixVersionOut
         timestamp_url_exe  = $exeTsa
         timestamp_url_msi  = $msiTsa
-        private_key_purged = $true
+        private_key_purged = $false
     }
-    $metaPath = Join-Path $OutDirResolved "build-sign-meta.json"
-    Write-Utf8NoBom -Path $metaPath -Content ($meta | ConvertTo-Json -Depth 6)
+    $buildSucceeded = $true
 } finally {
-    if ($cert -and $cert.Thumbprint) {
-        $certStoreItem = "Cert:\CurrentUser\My\$($cert.Thumbprint)"
-        Write-Host "Purging ephemeral signing certificate and private key: $($cert.Thumbprint)"
+    if ($cert) {
+        $cert.Dispose()
+    }
+
+    if ($certThumbprint) {
+        $certStoreItem = "Cert:\CurrentUser\My\$certThumbprint"
+        $deleteKeySucceeded = $false
+        Write-Host "Purging ephemeral signing certificate and private key: $certThumbprint"
+
         if (Test-Path -LiteralPath $certStoreItem) {
             try {
                 Remove-Item -LiteralPath $certStoreItem -DeleteKey -Force -ErrorAction Stop
+                $deleteKeySucceeded = $true
             } catch {
-                & certutil -delstore -user My $cert.Thumbprint 2>&1 | Out-Null
+                Write-Warning "Remove-Item -DeleteKey failed: $($_.Exception.Message); attempting explicit key and store deletion..."
+                & certutil -delstore -user My $certThumbprint 2>&1 | Out-Null
             }
         }
+
+        # Explicitly purge any residual CNG/CAPI private key material
+        if ($cngKeyName -and $cngProvider) {
+            if ([System.Security.Cryptography.CngKey]::Exists($cngKeyName, $cngProvider)) {
+                try {
+                    $residualKey = [System.Security.Cryptography.CngKey]::Open($cngKeyName, $cngProvider)
+                    try {
+                        $residualKey.Delete()
+                    } finally {
+                        $residualKey.Dispose()
+                    }
+                } catch {
+                    & certutil -csp $cngProvider.Provider -delkey -user $cngKeyName 2>&1 | Out-Null
+                }
+            }
+        } elseif ($cspContainerName -and $cspProviderName) {
+            & certutil -csp $cspProviderName -delkey -user $cspContainerName 2>&1 | Out-Null
+        }
+
+        # Confirm certificate absence in store
         if (Test-Path -LiteralPath $certStoreItem) {
-            throw "SECURITY FAILURE: Failed to purge ephemeral signing certificate/private key '$($cert.Thumbprint)' from Cert:\CurrentUser\My."
+            throw "SECURITY FAILURE: Failed to purge ephemeral signing certificate '$certThumbprint' from Cert:\CurrentUser\My."
+        }
+
+        # Confirm private key deletion (never rely solely on certificate store absence)
+        $keyDeletionConfirmed = $false
+        if ($cngKeyName -and $cngProvider) {
+            $cngExists = [System.Security.Cryptography.CngKey]::Exists($cngKeyName, $cngProvider)
+            $cngFileExists = $false
+            if ($cngUniqueName -and $env:APPDATA) {
+                $cngKeyPath = Join-Path $env:APPDATA "Microsoft\Crypto\Keys\$cngUniqueName"
+                $cngFileExists = Test-Path -LiteralPath $cngKeyPath
+            }
+            if ($cngExists -or $cngFileExists) {
+                throw "SECURITY FAILURE: Ephemeral CNG private key '$cngKeyName' still exists after cleanup."
+            }
+            $keyDeletionConfirmed = $true
+        } elseif ($cspContainerName -and $cspProviderName) {
+            & certutil -user -key -csp $cspProviderName $cspContainerName 2>&1 | Out-Null
+            $cspStillListed = ($LASTEXITCODE -eq 0)
+            $cspFileExists = $false
+            if ($cspUniqueName -and $env:APPDATA) {
+                $rsaRoot = Join-Path $env:APPDATA "Microsoft\Crypto\RSA"
+                if (Test-Path -LiteralPath $rsaRoot) {
+                    $cspFileExists = [bool](Get-ChildItem -Path $rsaRoot -Filter $cspUniqueName -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1)
+                }
+            }
+            if ($cspStillListed -or $cspFileExists) {
+                throw "SECURITY FAILURE: Ephemeral CAPI private key container '$cspContainerName' still exists after cleanup."
+            }
+            $keyDeletionConfirmed = $true
+        } elseif ($deleteKeySucceeded) {
+            $keyDeletionConfirmed = $true
+        }
+
+        if (-not $keyDeletionConfirmed) {
+            throw "SECURITY FAILURE: Unable to confirm deletion of ephemeral signing private key for certificate '$certThumbprint'."
         }
         $privateKeyPurged = $true
     }
@@ -336,6 +428,15 @@ try {
         $names = ($leakedPrivateFiles | ForEach-Object { $_.Name }) -join ", "
         throw "SECURITY FAILURE: Private key material found in OutDir: $names"
     }
+}
+
+if ($buildSucceeded -and $meta) {
+    if (-not $privateKeyPurged) {
+        throw "SECURITY FAILURE: Refusing to record build metadata because private key purge was not confirmed."
+    }
+    $meta.private_key_purged = $true
+    $metaPath = Join-Path $OutDirResolved "build-sign-meta.json"
+    Write-Utf8NoBom -Path $metaPath -Content ($meta | ConvertTo-Json -Depth 6)
 }
 
 Write-Host "Build and sign completed cleanly. Private key purged: $privateKeyPurged"

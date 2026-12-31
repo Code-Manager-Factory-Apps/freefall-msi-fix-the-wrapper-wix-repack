@@ -11,9 +11,9 @@
     "gh_auth_exit_code": 1,
     "push_permitted_in_lane": false,
     "blockers": [
-      "git remote -v returned no configured remote",
+      "git remote -v returned no configured remote (workspace is not a git repository)",
       "gh auth status exited 1: You are not logged into any GitHub hosts",
-      "executor lane instruction prohibits git push"
+      "live push/dispatch requires authenticated git push to main on GitHub"
     ],
     "workflow_run_id": null,
     "workflow_conclusion": null,
@@ -55,7 +55,7 @@
       "command": "python3 scripts/check_secret_hygiene.py --root .",
       "status": "PASS",
       "exit_code": 0,
-      "files_scanned": 33,
+      "files_scanned": 32,
       "findings": 0
     },
     "pre_release_acceptance_gate": {
@@ -71,6 +71,7 @@
       "status": "PASS",
       "exit_code": 0,
       "pinned_wix_extension_and_license_rtf_invocation_present": true,
+      "private_key_purged_recorded_after_confirmed_deletion": true,
       "check_msi_py_references": 0,
       "check_msi_ps1_references": 0
     },

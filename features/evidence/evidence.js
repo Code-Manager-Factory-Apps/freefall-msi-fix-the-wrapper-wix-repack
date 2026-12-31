@@ -115,14 +115,18 @@ function renderShaTable(evidence) {
     },
     {
       label: 'Signed Rebuilt MSI',
-      size: formatBytes(release.msi_size_bytes),
+      size: release.msi_size_bytes !== null && release.msi_size_bytes !== undefined && release.msi_size_bytes !== '' && Number.isFinite(Number(release.msi_size_bytes)) && Number(release.msi_size_bytes) > 0
+        ? formatBytes(release.msi_size_bytes)
+        : 'Pending',
       sha: release.msi_sha256 || '',
       match: release.msi_sha256 ? 'Recorded' : 'Pending',
       tone: release.msi_sha256 ? 'pass' : 'na',
     },
     {
       label: 'Downloaded Release Asset',
-      size: formatBytes(release.msi_size_bytes),
+      size: release.msi_size_bytes !== null && release.msi_size_bytes !== undefined && release.msi_size_bytes !== '' && Number.isFinite(Number(release.msi_size_bytes)) && Number(release.msi_size_bytes) > 0
+        ? formatBytes(release.msi_size_bytes)
+        : 'Pending',
       sha: release.downloaded_sha256 || '',
       match: release.sha256_match === true ? 'Match' : release.sha256_match === false ? 'Mismatch' : 'Pending',
       tone: release.sha256_match === true ? 'pass' : release.sha256_match === false ? 'fail' : 'na',
