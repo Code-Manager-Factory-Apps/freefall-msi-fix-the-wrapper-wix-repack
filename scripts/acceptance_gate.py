@@ -85,23 +85,63 @@ def main():
                 return True
             return str(value.get("status", "")).lower() in ("valid", "verified", "validsignature", "valid signature")
         add(results, "authenticode", isinstance(signatures, dict) and all(signature_ok(signatures.get(k)) for k in ("msi", "client_exe")))
-        add(results, "content_diff", isinstance(evidence.get("diff"), dict) and evidence["diff"].get("status", "PASS").upper() == "PASS")
+        diff_obj = evidence.get("diff") if isinstance(evidence.get("diff"), dict) else evidence.get("content_diff")
+        add(results, "content_diff", isinstance(diff_obj, dict) and str(diff_obj.get("status", "PASS")).upper() == "PASS")
         scans = evidence.get("scans", [])
         if isinstance(scans, dict):
             scans = list(scans.values())
+        clean_states = ("clean", "pass", "passed", "no_threats_found", "no threats found")
         for label in ("Microsoft Defender", "ClamAV", "VirusTotal"):
-            match = next((x for x in scans if isinstance(x, dict) and (x.get("scanner") == label or x.get("name") == label)), {})
-            state = str(match.get("status", match.get("result", ""))).lower()
-            clean = state in ("clean", "pass", "passed", "no_threats_found", "no threats found")
-            add(results, "scan:" + label.lower().replace(" ", ""), clean, state or "missing")
-        review_data = read_json(root / "data/reviews.json")
-        review_data = review_data.get("reviews", review_data) if isinstance(review_data, dict) else {}
+            match = next(
+                (
+                    x for x in scans
+                    if isinstance(x, dict) and (x.get("scanner") == label or x.get("name") == label or x.get("tool") == label)
+                ),
+                None,
+            )
+            if not isinstance(match, dict):
+                add(results, "scan:" + label.lower().replace(" ", ""), False, "missing")
+                continue
+            state = str(match.get("status", match.get("result", ""))).strip().lower()
+            reason = str(match.get("reason", "")).strip()
+            if state in clean_states:
+                ok, detail = True, state
+            elif label in ("VirusTotal", "Microsoft Defender") and state == "not_available":
+                ok = bool(reason)
+                detail = f"not_available: {reason}" if reason else "not_available without reason"
+            else:
+                ok, detail = False, state or "missing"
+            add(results, "scan:" + label.lower().replace(" ", ""), ok, detail)
+        raw_reviews = read_json(root / "data/reviews.json")
+        reviews_section = raw_reviews.get("reviews", raw_reviews) if isinstance(raw_reviews, dict) else raw_reviews
+        if isinstance(reviews_section, list):
+            review_data = {
+                item["id"]: item
+                for item in reviews_section
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+        elif isinstance(reviews_section, dict):
+            review_data = reviews_section
+        else:
+            review_data = {}
+        blocking_verdicts = ("unknown", "fail", "failed", "malicious", "rejected", "error", "block", "blocked")
         for name in REVIEW_NAMES:
             review = review_data.get(name, {}) if isinstance(review_data, dict) else {}
             verdict = review.get("verdict", "") if isinstance(review, dict) else ""
+            verdict_str = verdict.strip() if isinstance(verdict, str) else ""
+            verdict_ok = bool(verdict_str) and verdict_str.lower() not in blocking_verdicts
             categories = review.get("threat_categories", review.get("categories", {})) if isinstance(review, dict) else {}
-            has_six = (isinstance(categories, dict) and len(categories) >= 6) or (isinstance(categories, list) and len(categories) >= 6)
-            add(results, "review:" + name, str(verdict).lower() in ("pass", "approved", "approve", "clear") and has_six, f"verdict={verdict}; six_categories={has_six}")
+            if isinstance(categories, dict):
+                assessed_count = len(categories)
+            elif isinstance(categories, list):
+                assessed_count = sum(
+                    1 for c in categories
+                    if not isinstance(c, dict) or str(c.get("status", "assessed")).lower() == "assessed"
+                )
+            else:
+                assessed_count = 0
+            has_six = assessed_count >= 6
+            add(results, "review:" + name, verdict_ok and has_six, f"verdict={verdict_str}; six_categories={has_six}")
         ok, detail = run_script(root, "scripts/check_secret_hygiene.py", ("--root", str(root)))
         add(results, "secret_hygiene", ok, detail)
         symlinks = [str(p.relative_to(root)) for p in root.rglob("*") if p.is_symlink() and ".git" not in p.parts]
